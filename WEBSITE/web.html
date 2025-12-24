@@ -1,0 +1,1019 @@
+<!DOCTYPE html><html>
+<!--
+Before anyone asks: no, this is not possible in PJS, unless someone far smarter than me comes up with the hack to end all hacks.
+
+All of these effects are shaders written in GLSL. They run on your GPU and are *much* faster than doing the same effect manually on the CPU.
+
+As usual, any and all of this code is completely free to use (with credit of course). The shaders here are just the tip of the iceberg and you can do so much more with OpenGL.
+
+The shadow caster isn't a shader, I just needed some kind of animation. You can still use it if you want, though.
+
+Controls:
+    Click to cycle between 6 shader modes:
+        1. Static chromatic abberation.
+        2. Chromatic abberation that varies over time.
+        3. Randomly glitches bars and shifts them left or right.
+        4. Film grain/static effect on the entire canvas.
+        5. More intense grain, only around the cursor.
+        6. Same as the previous effect, but only appears in areas that aren't in shadow.
+    
+    Press any key to display my glorious thumbnail.
+    
+PS: Editing any of this code will usually cause massive lag. I have no idea why this happens but reloading the entire webpage fixes it.
+-->
+<head>
+    <title>I am inside your GPU.</title>
+    <!-- Pull down the file for p5.js so we can use it -->
+    <script src="https://cdn.jsdelivr.net/npm/p5@2.0.5/lib/p5.min.js"></script>
+    <link rel="preconnect" href="https://fonts.googleapis.com">
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+    <link href="https://fonts.googleapis.com/css2?family=Red+Hat+Display&family=Roboto+Mono&display=swap" rel="stylesheet">
+<script type>
+    //collect and delete animation frames that have already occured 
+for(var i = window.requestAnimationFrame(function() {}); i > 0; i--) {
+    window.cancelAnimationFrame(i);
+}
+</script>
+<!-- main project code -->
+<script type>(()=>{
+/**
+ * Shared container for constant values.
+ */
+const CONSTANTS = {
+    /**
+     * Polygons to cast shadows off of. Polygons can be concave or convex but must have at least 3 vertices.
+     */
+    SHADOW_POLYGONS: [
+        [
+            [75, 75],
+            [200, 100],
+            [180, 180],
+            [75, 180],
+        ],
+        [
+            [235, 457],
+            [143, 364],
+            [113, 480],
+        ],
+        [
+            [324, 111],
+            [406, 129],
+            [446, 180],
+            [465, 284],
+            [558, 203],
+            [490, 64],
+            [331, 60]
+        ],
+        [
+            [392, 386],
+            [518, 421],
+            [519, 504],
+            [432, 503],
+        ],
+        [
+            [274, 235],
+            [254, 315],
+            [361, 303]
+        ]
+    ],
+};
+
+/**
+ * Shared container for global variables.
+ */
+const Globals = {
+    canvas: null,
+    shadowCaster: null,
+    scaledShadowPolygons: null,
+    shaders: null,
+};
+
+/**
+ * Converts an angle from degrees to radians.
+ */
+function degToRad(angle) {
+    return angle * Math.PI / 180;
+}
+
+/**
+ * Converts an angle from radians to degrees.
+ */
+function radToDeg(angle) {
+    return angle * 180 / Math.PI;
+}
+
+// I'm aware that p5 has a built-in vector class, but it has to be created with createVector() and that requires a reference to a p5 sketch, so it's a huge pain to use in instance mode.
+
+/**
+ * Represents a 2D vector.
+ */
+class Vector2D {
+    constructor(x, y) {
+        if (typeof x === "number") {
+            this.x = x;
+            this.y = y;
+        }
+        // calling the constructor with no parameters creates a zero vector
+        else {
+            this.x = 0;
+            this.y = 0;
+        }
+    }
+    
+    /**
+     * Constructs a vector from an angle and a length.
+     * @param [angleMode] The unit to use for angles. Defaults to whatever `Vector2D.angleMode` is currently set to.
+     */
+    static fromPolar(theta, radius = 1, angleMode = Vector2D.angleMode) {
+        // the built-in sine and cosine functions always use radians
+        if (angleMode === "degrees") {
+            theta = degToRad(theta);
+        }
+        return new Vector2D(Math.cos(theta) * radius, Math.sin(theta) * radius);
+    }
+    
+    /**
+     * Returns a string representation of the vector.
+     */
+    toString() {
+        return `(${this.x}, ${this.y})`;
+    }
+    set(x, y) {
+        if (x instanceof Vector2D) {
+            this.x = x.x;
+            this.y = x.y;
+        }
+        else {
+            this.x = x;
+            this.y = y;
+        }
+        // return a reference to ourself so that chained methods work
+        return this;
+    }
+    
+    /**
+     * Copies the vector.
+     */
+    copy() {
+        return new Vector2D(this.x, this.y);
+    }
+    
+    add(x, y) {
+        if (x instanceof Vector2D) {
+            this.x += x.x;
+            this.y += x.y;
+        }
+        else {
+            this.x += x;
+            this.y += y;
+        }
+        // return a reference to ourself so that chained methods work
+        return this;
+    }
+    sub(x, y) {
+        if (x instanceof Vector2D) {
+            this.x -= x.x;
+            this.y -= x.y;
+        }
+        else {
+            this.x -= x;
+            this.y -= y;
+        }
+        // return a reference to ourself so that chained methods work
+        return this;
+    }
+    
+    /**
+     * Multiplies the vector's x and y components by a scalar. Returns a reference to the vector for
+     * chaining.
+     */
+    mult(s) {
+        this.x *= s;
+        this.y *= s;
+        return this;
+    }
+    
+    /**
+     * Divides the vector's x and y components by a scalar. Returns a reference to the vector for
+     * chaining.
+     */
+    div(s) {
+        this.x /= s;
+        this.y /= s;
+        return this;
+    }
+    
+    /**
+     * Returns the magnitude (length) of the vector, squared. This is faster than `mag()` and can be
+     * useful when you don't need the exact length.
+     */
+    magSq() {
+        return Math.pow(this.x, 2) + Math.pow(this.y, 2);
+    }
+    
+    /**
+     * Returns the magnitude (length) of the vector.
+     */
+    mag() {
+        return Math.sqrt(Math.pow(this.x, 2) + Math.pow(this.y, 2));
+    }
+    
+    /**
+     * Sets the magnitude (length) of the vector. Returns a reference to the vector for chaining.
+     */
+    setMag(mag) {
+        // do some division to find a scalar, then use mult() to apply it to both components
+        return this.mult(mag / this.mag());
+    }
+    
+    limit(minimum, maximum) {
+        // handle overloads
+        if (maximum === undefined) {
+            maximum = minimum;
+            minimum = 0;
+        }
+        // use magSq() to avoid an expensive square root operation
+        if (this.magSq() < Math.pow(minimum, 2)) {
+            this.setMag(minimum);
+        }
+        if (this.magSq() > Math.pow(maximum, 2)) {
+            this.setMag(maximum);
+        }
+        return this;
+    }
+    
+    /**
+     * Returns the angle the vector is pointing in.
+     * @param [angleMode] The unit to use for angles. Defaults to whatever `Vector2D.angleMode` is
+     *      currently set to.
+     */
+    heading(angleMode = Vector2D.angleMode) {
+        const a = Math.atan2(this.y, this.x);
+        if (angleMode === "degrees") {
+            return radToDeg(a);
+        }
+        return a;
+    }
+    /**
+     * Sets the angle the vector is pointing in. Returns a reference to the vector for chaining.
+     * @param [angleMode] The unit to use for angles. Defaults to whatever `Vector2D.angleMode` is currently set to.
+     */
+    setHeading(heading, angleMode = Vector2D.angleMode) {
+        if (angleMode === "degrees") {
+            heading = degToRad(heading);
+        }
+        // maintain current length
+        const mag = this.mag();
+        this.x = Math.cos(heading) * mag;
+        this.y = Math.sin(heading) * mag;
+        return this;
+    }
+    
+    /**
+     * Rotates the vector by some angle, relative to its current angle. Returns a reference to the vector for chaining.
+     * @param [angleMode] The unit to use for angles. Defaults to whatever `Vector2D.angleMode` is currently set to.
+     */
+    rotate(angle, angleMode = Vector2D.angleMode) {
+        this.setHeading(this.heading() + angle, angleMode);
+        return this;
+    }
+    
+    dot(x, y) {
+        if (x instanceof Vector2D) {
+            return this.x * x.x + this.y * x.y;
+        }
+        return this.x * x + this.y * y;
+    }
+    
+    /**
+     * Normalizes the vector so that its length is 1. A zero vector remains at length 0. Returns a reference to the vector for chaining.
+     */
+    normalize() {
+        if (this.nonZero()) {
+            this.setMag(1);
+        }
+        return this;
+    }
+    
+    distSq(x, y) {
+        if (x instanceof Vector2D) {
+            return Math.pow(this.x - x.x, 2) + Math.pow(this.y - x.y, 2);
+        }
+        else {
+            return Math.pow(this.x - x, 2) + Math.pow(this.y - y, 2);
+        }
+    }
+    
+    dist(x, y) {
+        if (x instanceof Vector2D) {
+            return Math.sqrt(Math.pow(this.x - x.x, 2) + Math.pow(this.y - x.y, 2));
+        }
+        else {
+            return Math.sqrt(Math.pow(this.x - x, 2) + Math.pow(this.y - y, 2));
+        }
+    }
+    
+    equals(x, y) {
+        if (x instanceof Vector2D) {
+            return this.x === x.x && this.y === x.y;
+        }
+        else {
+            return this.x === x && this.y === y;
+        }
+    }
+    
+    /**
+     * Snaps the vector's components to zero if its length is below a certain threshold. This can be useful for avoiding issues caused by floating-point imprecision. Returns a reference to the vector for chaining.
+     */
+    snapZero(threshold = 0.01) {
+        // use magSq() to avoid an expensive square root operation
+        if (this.magSq() < Math.pow(threshold, 2)) {
+            this.x = 0;
+            this.y = 0;
+        }
+        return this;
+    }
+    
+    /**
+     * Returns whether either of the vector's components are not zero.
+     */
+    nonZero() {
+        return this.x !== 0 || this.y !== 0;
+    }
+}
+/**
+ * What units to use for angles in `fromPolar()`, `heading()`, and `setHeading()`. All three methods have parameters that can override this. The default angle mode is `"radians:"`.
+ */
+Vector2D.angleMode = "radians";
+
+/**
+ * Applies shaders to a canvas.
+ */
+class Shaders {
+    constructor(canvas) {
+        // contains shaders used by this specific instance
+        this.contextShaders = {};
+        if (!Shaders.initialized) {
+            throw new Error("Shaders are not initialized.");
+        }
+        
+        // set up drawing surfaces
+        this.renderTarget = canvas;
+        this.buffer = Shaders.p5.createGraphics(canvas.width, canvas.height, "webgl");
+        this.emptyMask = Shaders.p5.createGraphics(canvas.width, canvas.height);
+        this.shaderTexture = Shaders.p5.createGraphics(canvas.width, canvas.height);
+        this.emptyMask.background("#ffffff");
+        this.buffer.noStroke();
+        
+        // transfer shader contexts
+        for (const [name, shader] of Object.entries(Shaders.compiledShaders)) {
+            this.contextShaders[name] = shader.copyToContext(this.buffer);
+        }
+    }
+    
+    /**
+     * Compiles all shaders and sets up some other things. This *must* be called before any instances of this class are created!
+     */
+    static init(p5) {
+        Shaders.initialized = true;
+        Shaders.p5 = p5;
+        
+        // shaders can only be created by a webgl canvas
+        const shaderBuilder = p5.createGraphics(100, 100, "webgl");
+        console.log("Compiling shaders...");
+        const start = window.performance.now();
+        
+        for (const [name, code] of Object.entries(Shaders.SHADER_CODE)) {
+            Shaders.compiledShaders[name] = shaderBuilder.createShader(Shaders.VERTEX_SHADER, code);
+        }
+        
+        console.log(`Done in ${window.performance.now() - start} ms.`);
+    }
+    
+    // seeded random number generator (this feels overkill but it actually isn't)
+    static splitMix32(seed) {
+        // note: | and |= are used to make JS use bitwise operations, which are significantly faster than normal mutiplication and addition
+        seed |= 0;
+        // don't ask me what those hex numbers are
+        seed = seed + 0x9e3779b9 | 0;
+        let t = seed ^ seed >>> 16;
+        t = Math.imul(t, 0x21f0aaad);
+        t = t ^ t >>> 15;
+        t = Math.imul(t, 0x735a2d97);
+        return ((t = t ^ t >>> 15) >>> 0) / 4294967296;
+    }
+    
+    /**
+     * Helper method that applies a shader to the render target.
+     */
+    applyShader(shaderName, mask, uniforms) {
+        const shader = this.contextShaders[shaderName];
+        // other uniforms depend on the shader
+        for (const [key, value] of Object.entries(uniforms)) {
+            shader.setUniform(key, value);
+        }
+        // masks must be exactly the same size as the image
+        if (mask.width !== this.renderTarget.width || mask.height !== this.renderTarget.height) {
+            throw new Error(`Shader mask must be exactly the same size as the render target (expected ${this.renderTarget.width}x${this.renderTarget.height}, received ${mask.width}x${mask.height})`);
+        }
+        
+        // render target and mask are common across all shaders
+        shader.setUniform("renderTarget", this.renderTarget);
+        shader.setUniform("mask", mask);
+        
+        // shaders can only be used on a webgl drawing surface, so we have to draw the current image in a webgl buffer, apply the shader to it, and then draw the image back onto the
+        // actual drawing surface
+        this.buffer.shader(shader);
+        this.buffer.texture(this.renderTarget);
+        this.buffer.plane(this.buffer.width / 2, this.buffer.height / 2);
+        this.renderTarget.push();
+        this.renderTarget.imageMode("corner");
+        this.renderTarget.image(this.buffer, 0, 0);
+        this.renderTarget.pop();
+    }
+    
+    /**
+     * Offsets the red and blue channels to the left and right.
+     * @param distance How far to shift each channel, in pixels.
+     * @param [mask] Alpha mask to restrict what parts of the image are shaded.
+     */
+    chromaticAbberation({ distance, mask = this.emptyMask }) {
+        this.applyShader("chromatic abberation", mask, {
+            shiftDistance: distance / this.renderTarget.width
+        });
+    }
+    
+    /**
+     * Offsets the red and blue channels to the left and right. Distance varies over time.
+     * @param maxDistance Maximum distance that channels can be shifted, in pixels.
+     * @param [cutoff] Cutoff value for the noise function; between 0 and 1.
+     * @param [mask] Alpha mask to restrict what parts of the image are shaded.
+     */
+    noiseAbberation({ maxDistance, cutoff = 0.3, mask = this.emptyMask }) {
+        // get offset amount and apply cutoff
+        let v = Shaders.p5.noise(Shaders.p5.millis() / 100);
+        if (v < cutoff) {
+            return;
+        }
+        v = Math.pow((v - cutoff) * 1 / (1 - cutoff), 2);
+        this.chromaticAbberation({
+            distance: maxDistance * v,
+            mask: mask
+        });
+    }
+    
+    /**
+     * Applies a film grain or static-like effect to the image.
+     * @param [mask] Alpha mask to restrict what parts of the image are shaded.
+     * @param [intensity=1] Scales how intense the grain is. 0 has no effect and 1 makes the image's pixels completely random.
+     */
+    filmGrain({ intensity, mask = this.emptyMask }) {
+        this.applyShader("film grain", mask, {
+            timeSeconds: Shaders.p5.millis() / 1000,
+            intensity: intensity
+        });
+    }
+    
+    originGrain({ origin, baseIntensity, falloffStart, falloffEnd, mask = this.emptyMask }) {
+        this.applyShader("origin grain", mask, {
+            timeSeconds: Shaders.p5.millis() / 1000,
+            originX: origin.x,
+            originY: origin.y,
+            baseIntensity: baseIntensity,
+            falloffStart: falloffStart,
+            falloffEnd: falloffEnd,
+            textureWidth: this.renderTarget.width,
+            textureHeight: this.renderTarget.height
+        });
+    }
+    
+    lineDisplacement({ minLines, maxLines, minShift, maxShift, minLineHeight, maxLineHeight, updatesPerSecond = 0.1, mask = this.emptyMask }) {
+        const timeInterval = Math.floor(Shaders.p5.millis() / (updatesPerSecond * 1000));
+        const numLines = Math.floor(Shaders.p5.lerp(minLines, maxLines + 1, Shaders.splitMix32(timeInterval)));
+        const lines = [];
+        
+        for (let i = 0; i < numLines; ++i) {
+            const lineStart = Math.floor(Shaders.p5.lerp(0, this.renderTarget.height - minLineHeight, Shaders.splitMix32(timeInterval * (i + 1) + 1)));
+            const lineEnd = Math.min(lineStart + Shaders.p5.lerp(minLineHeight, maxLineHeight, Shaders.splitMix32(timeInterval * (i + 1) + 2)), this.renderTarget.height);
+            const shift = Math.floor(Shaders.p5.lerp(minShift, maxShift, Shaders.splitMix32(timeInterval * (i + 1) + 3)) * (Shaders.splitMix32(timeInterval * (i + 1) + 3) > 0.5 ? 1 : -1));
+            lines.push([lineStart, lineEnd, shift]);
+        }
+        
+        this.shaderTexture.background("#000000");
+        this.shaderTexture.noStroke();
+        
+        for (const line of lines) {
+            this.shaderTexture.fill(Shaders.p5.map(line[2], -this.renderTarget.width, this.renderTarget.width, 0, 255));
+            this.shaderTexture.rect(0, line[0], this.shaderTexture.width, Math.floor(line[1] - line[0]));
+        }
+        
+        this.applyShader("line displacement", mask, {
+            lineTexture: this.shaderTexture
+        });
+    }
+}
+/**
+ * Code for all shaders. Shaders are written in a language called GLSL and run on the GPU, which makes the *much* faster than doing this kind of stuff manually. I'm not even going to explain the full GLSL syntax, but if you've ever had the misfortune of writing C then it's pretty close to that.
+ */
+Shaders.SHADER_CODE = {
+    ["chromatic abberation"]: `
+#ifdef GL_ES
+precision mediump float;
+#endif
+
+// this stores the coordinates of the current pixel (kind of)
+varying vec2 vTexCoord;
+
+// uniforms are global variables that get set once before each time the shader runs
+uniform sampler2D renderTarget;
+uniform sampler2D mask;
+
+uniform float shiftDistance;
+
+// main() runs once for every pixel on the image
+void main() {
+    // grab the color of the current pixel
+    vec4 fragColor = texture2D(renderTarget, vTexCoord);
+    float maskAlpha = texture2D(mask, vTexCoord).a;
+    if (maskAlpha == 0.0) {
+        // when main() exits, the current pixel's color will be set to gl_FragColor
+        gl_FragColor = fragColor;
+        return;
+    }
+    
+    vec2 offset = vec2(shiftDistance, 0.0);
+    
+    vec3 color;
+    color.r = texture2D(renderTarget, vTexCoord + offset).r;
+    color.g = texture2D(renderTarget, vTexCoord).g;
+    color.b = texture2D(renderTarget, vTexCoord - offset).b;
+    
+    gl_FragColor = mix(fragColor, vec4(color, 1.0), maskAlpha);
+}`,
+
+["film grain"]: `
+#ifdef GL_ES
+precision mediump float;
+#endif
+
+varying vec2 vTexCoord;
+
+uniform sampler2D renderTarget;
+uniform sampler2D mask;
+
+uniform float intensity;
+uniform float timeSeconds;
+
+float getNoise(float time) {
+    return (
+        fract(
+            sin(
+                dot(vTexCoord * time, vec2(12.9898, 78.233))
+            ) * 43758.5453
+        ) - 0.5
+    ) * 2.0;
+}
+
+void main() {
+    vec4 fragColor = texture2D(renderTarget, vTexCoord);
+    float maskAlpha = texture2D(mask, vTexCoord).a;
+    if (maskAlpha == 0.0) {
+        gl_FragColor = fragColor;
+        return;
+    }
+    
+    float noise = getNoise(timeSeconds);
+
+    fragColor.r += noise * intensity;
+    fragColor.g += noise * intensity;
+    fragColor.b += noise * intensity;
+
+    fragColor.r = clamp(fragColor.r, 0.0, 1.0);
+    fragColor.g = clamp(fragColor.g, 0.0, 1.0);
+    fragColor.b = clamp(fragColor.b, 0.0, 1.0);
+
+    gl_FragColor = mix(gl_FragColor, fragColor, maskAlpha);
+}`,
+
+["origin grain"]: `
+#ifdef GL_ES
+precision mediump float;
+#endif
+
+varying vec2 vTexCoord;
+
+uniform sampler2D renderTarget;
+uniform sampler2D mask;
+
+uniform float baseIntensity;
+uniform float timeSeconds;
+uniform float originX;
+uniform float originY;
+uniform float falloffStart;
+uniform float falloffEnd;
+uniform float textureWidth;
+uniform float textureHeight;
+
+float getNoise(float time) {
+    return (
+        fract(
+            sin(
+                dot(vTexCoord * time, vec2(12.9898, 78.233))
+            ) * 43758.5453
+        ) - 0.5
+    ) * 2.0;
+}
+
+void main() {
+    vec4 fragColor = texture2D(renderTarget, vTexCoord);
+    float maskAlpha = texture2D(mask, vTexCoord).a;
+    if (maskAlpha == 0.0) {
+        gl_FragColor = fragColor;
+        return;
+    }
+
+    float dist = distance(
+        vTexCoord * vec2(textureWidth, textureHeight),
+        vec2(originX, originY)
+    );
+
+    float intensity = (
+        dist < falloffStart ? baseIntensity :
+        dist > falloffEnd ? 0.0 :
+        baseIntensity * (1.0 - (dist - falloffStart) / (falloffEnd - falloffStart))
+    );
+
+    if (intensity > 0.0) {
+        float noise = getNoise(timeSeconds);
+
+        fragColor.r += noise * intensity;
+        fragColor.g += noise * intensity;
+        fragColor.b += noise * intensity;
+
+        fragColor.r = clamp(fragColor.r, 0.0, 1.0);
+        fragColor.g = clamp(fragColor.g, 0.0, 1.0);
+        fragColor.b = clamp(fragColor.b, 0.0, 1.0);
+    }
+
+    gl_FragColor = mix(gl_FragColor, fragColor, maskAlpha);
+}`,
+
+["line displacement"]: `
+#ifdef GL_ES
+precision mediump float;
+#endif
+
+varying vec2 vTexCoord;
+vec4 fragColor;
+
+uniform sampler2D renderTarget;
+uniform sampler2D mask;
+uniform sampler2D lineTexture;
+    
+void main() {
+    vec4 fragColor = texture2D(renderTarget, vTexCoord);
+    float maskAlpha = texture2D(mask, vTexCoord).a;
+    if (maskAlpha == 0.0) {
+        gl_FragColor = fragColor;
+        return;
+    }
+
+    float displacement = texture2D(lineTexture, vTexCoord).r;
+    if (displacement == 0.0) {
+        gl_FragColor = fragColor;
+        return;
+    }
+
+    float shift = displacement * 2.0 - 1.0;
+    vec2 offset = vec2(shift, 0.0);
+    
+    gl_FragColor = mix(gl_FragColor, texture2D(renderTarget, vTexCoord + offset), maskAlpha);
+}`
+};
+
+/**
+ * Dummy vertex shader that just maps directly to screen coordinates. Required because p5.Shader objects require both a vertex and a fragment shader, but I only care about fragment shaders.
+ */
+Shaders.VERTEX_SHADER = `
+    attribute vec3 aPosition;
+    attribute vec2 aTexCoord;
+    
+    varying vec2 vTexCoord;
+    
+    void main() {
+        // copy the texcoords
+        vTexCoord = aTexCoord;
+    
+        vec4 positionVec4 = vec4(aPosition, 1.0);
+        positionVec4.x = positionVec4.x * 2.0;
+        positionVec4.y = positionVec4.y * -2.0;
+    
+        gl_Position = positionVec4;
+    }
+`;
+
+/**
+ * Compiled p5.Shader objects for each block of shader code.
+ */
+Shaders.compiledShaders = {};
+Shaders.initialized = false;
+
+/**
+ * Casts shadows.
+ */
+class ShadowCaster {
+    constructor(sketch, width, height) {
+        this.mask_ = sketch.createGraphics(width, height);
+        this.mask.background("#0000000");
+        this.inverseMask_ = sketch.createGraphics(width, height);
+        this.inverseMask.clear();
+    }
+    /**
+     * The alpha mask with the last shadow cast results. Areas in shadow are fully transparent and areas not in shadow are solid black.
+     */
+    get mask() { return this.mask_; }
+    /**
+     * The reverse of the mask. Areas in shadow are solid black and areas not in shadow are fully transparent.
+     */
+    get inverseMask() { return this.inverseMask_; }
+    
+    /**
+     * Returns where two line segments intersect, along with the distance between the intersection and the start of the first line. Returns `null` if there is no intersection.
+     */
+    static lineIntersection(l1, l2) {
+        const s1x = l1.end.x - l1.start.x;
+        const s1y = l1.end.y - l1.start.y;
+        const s2x = l2.end.x - l2.start.x;
+        const s2y = l2.end.y - l2.start.y;
+        var s = (-s1y * (l1.start.x - l2.start.x) + s1x * (l1.start.y - l2.start.y)) /
+            (-s2x * s1y + s1x * s2y);
+        var t = (s2x * (l1.start.y - l2.start.y) - s2y * (l1.start.x - l2.start.x)) /
+            (-s2x * s1y + s1x * s2y);
+        if (s >= 0 && s <= 1 && t >= 0 && t <= 1) {
+            return [new Vector2D(l1.start.x + (t * s1x), l1.start.y + (t * s1y)), t];
+        }
+        return null;
+    }
+    
+    /**
+     * Casts a single ray to all shadow polygons and returns the closest intersection point to the start of the ray.
+     */
+    static raycast(ray, polygons) {
+        let closestIntersection = [new Vector2D(), Infinity];
+        for (const polygon of polygons) {
+            // postfix operator hack to start with the first and last vertices
+            for (let i = 0, j = polygon.length - 1; i < polygon.length; j = i++) {
+                const intersection = ShadowCaster.lineIntersection(ray, {
+                    start: polygon[i],
+                    end: polygon[j]
+                });
+                if (intersection !== null && intersection[1] < closestIntersection[1]) {
+                    closestIntersection = intersection;
+                }
+            }
+        }
+        return closestIntersection[0];
+    }
+    
+    /**
+     * Casts onto the shadow mask.
+     */
+    cast(origin, polygons) {
+        // generate all rays
+        const rayEnds = [];
+        for (const polygon of polygons) {
+            for (const vertex of polygon) {
+                const angle = vertex.copy().sub(origin).heading();
+                rayEnds.push([
+                    Vector2D.fromPolar(angle, 10000).add(origin),
+                    // the angle is included to make sorting easier
+                    angle
+                ]);
+                // two other rays are cast for each corner, offset by a very small angle, to catch edges behind that corner
+                rayEnds.push([
+                    Vector2D.fromPolar(angle + 0.0001, 10000).add(origin),
+                    angle + 0.0001
+                ]);
+                rayEnds.push([
+                    Vector2D.fromPolar(angle - 0.0001, 10000).add(origin),
+                    angle - 0.0001
+                ]);
+            }
+        }
+        
+        // sort in clockwise order to get a smooth polygon, then convert to line objects
+        const rays = rayEnds.sort((a, b) => a[1] - b[1]).map(r => ({
+            start: origin,
+            end: r[0]
+        }));
+        
+        // cast all the rays and draw the light polygon
+        const lightPolygon = [];
+        for (const ray of rays) {
+            lightPolygon.push(ShadowCaster.raycast(ray, polygons));
+        }
+        this.inverseMask.clear();
+        this.inverseMask.noStroke();
+        this.inverseMask.fill("#000000");
+        this.inverseMask.beginShape();
+        for (const v of lightPolygon) {
+            this.inverseMask.vertex(v.x, v.y);
+        }
+        this.inverseMask.endShape("close");
+        this.mask.background("#0000000");
+        this.mask.noStroke();
+        this.mask.erase();
+        this.mask.beginShape();
+        for (const v of lightPolygon) {
+            this.mask.vertex(v.x, v.y);
+        }
+        this.mask.endShape("close");
+    }
+}
+
+// creates and runs the actual sketch object
+const sketch = (p5) => {
+    let showThumbnail = false;
+    let ohNoes, npcAvatar;
+    const mpos = new Vector2D();
+    const shaderCallbacks = [
+        // static chromatic aberation
+        () => {
+            Globals.shaders.chromaticAbberation({
+                distance: 10
+            });
+        },
+        // variable chromatic abberation
+        () => {
+            Globals.shaders.noiseAbberation({
+                maxDistance: 50,
+                cutoff: 0.3
+            });
+        },
+        // line displacement
+        () => {
+            Globals.shaders.lineDisplacement({
+                minLines: -2,
+                maxLines: 3,
+                minLineHeight: 10,
+                maxLineHeight: 30,
+                minShift: 10,
+                maxShift: 25
+            });
+        },
+        // global film grain
+        () => {
+            Globals.shaders.filmGrain({
+                intensity: 0.15
+            });
+        },
+        // origin grain
+        () => {
+            Globals.shaders.originGrain({
+                origin: mpos,
+                baseIntensity: 0.75,
+                falloffStart: 50,
+                falloffEnd: 300
+            });
+        },
+        // origin grain in unshadowed areas
+        () => {
+            Globals.shaders.originGrain({
+                origin: mpos,
+                baseIntensity: 0.75,
+                falloffStart: 50,
+                falloffEnd: 300,
+                mask: Globals.shadowCaster.inverseMask
+            });
+        },
+    ];
+    let currentShader = 0;
+    let fpsBuffer = Array(30).fill(0);
+    p5.setup = async () => {
+        const canvas = p5.createCanvas(600, 600);
+        // i already have a reference to the canvas that i got from the canvas parameter, and i can use that to make mouse functions only trigger when the mouse is over the canvas, but if i do that then it just casually doesn't pass an event to mousePressed???? so now i have to use this to get a DIFFERENT reference to the SAME THING just to fix that. I SHOULD NOT HAVE TO DO ANY OF THIS DO YOU REALIZE HOW LONG IT TOOK ME TO FIND THIS BUG
+        const c = document.getElementById(canvas.id());
+        // makes keyboard functions only work when the canvas has focus (and makes the debug console hotkey still work)
+        c.tabIndex = -1;
+        c.addEventListener("mousedown", mousePressed);
+        c.addEventListener("keydown", keyPressed);
+        // disables the right-click menu
+        c.addEventListener("contextmenu", (e) => e.preventDefault());
+        
+        // shaders require a seperate drawing surface to work
+        Globals.canvas = p5.createGraphics(p5.width, p5.height);
+        // prevents blurring at higher pixel sizes
+        p5.noSmooth();
+        // add a shadow polygon for the canvas bounds
+        CONSTANTS.SHADOW_POLYGONS.push([
+            [0, 0],
+            [p5.width, 0],
+            [p5.width, p5.height],
+            [0, p5.height]
+        ]);
+        
+        // convert shadow polygons to vectors
+        Globals.scaledShadowPolygons = CONSTANTS.SHADOW_POLYGONS.map(polygon => polygon.map(vertex => new Vector2D(vertex[0], vertex[1])));
+        
+        Globals.shadowCaster = new ShadowCaster(p5, Globals.canvas.width, Globals.canvas.height);
+        Shaders.init(p5);
+        Globals.shaders = new Shaders(Globals.canvas);
+        
+        console.log("Loading thumbnail images...");
+        const start = window.performance.now();
+        ohNoes = await p5.loadImage("https://cdn.kastatic.org/third_party/javascript-khansrc/live-editor/build/images/creatures/OhNoes.png");
+        npcAvatar = await p5.loadImage("https://cdn.kastatic.org/third_party/javascript-khansrc/live-editor/build/images/avatars/piceratops-seedling.png");
+        console.log(`Done in ${window.performance.now() - start} ms`);
+    };
+    
+    p5.draw = () => {
+        if (showThumbnail) {
+            Globals.canvas.background(255);
+            Globals.canvas.imageMode("center");
+            Globals.canvas.image(ohNoes, 100, 85);
+            Globals.canvas.image(npcAvatar, 380, 410);
+            Globals.canvas.noStroke();
+            Globals.canvas.fill(0);
+            Globals.canvas.textFont("Impact", 28);
+            Globals.canvas.textAlign("left", "top");
+            Globals.canvas.text("NOOOOO!!!! YOU CAN'T JUST USE\n" +
+                "SHADERS TO GET AROUND LAG!!!! YOU\n" +
+                "HAVE TO USE THE CPU FOR\n" +
+                "EVERYTHING AND DEAL WITH IT!!!", 30, 160);
+            Globals.canvas.textAlign("center", "center");
+            Globals.canvas.text("haha graphics card\ngo brrrrr", 430, 520);
+            Globals.canvas.textSize(80);
+            Globals.canvas.text("🖥️", 480, 420);
+            p5.image(Globals.canvas, 0, 0);
+            return;
+        }
+        
+        mpos.set(p5.constrain(p5.mouseX, 1, Globals.canvas.width - 1), p5.constrain(p5.mouseY, 1, Globals.canvas.height - 1));
+        
+        // basic multicolored background
+        Globals.canvas.push();
+        Globals.canvas.colorMode("hsb");
+        Globals.canvas.noStroke();
+        for (var y = 0; y < Globals.canvas.height; y += 50) {
+            for (var x = 0; x < Globals.canvas.width; x += 50) {
+                Globals.canvas.fill((y * 16 + x * 16) % 256, 50, 100);
+                Globals.canvas.rect(x, y, 50, 50);
+            }
+        }
+        Globals.canvas.pop();
+        
+        // draw shadows
+        Globals.shadowCaster.cast(mpos, Globals.scaledShadowPolygons);
+        Globals.canvas.image(Globals.shadowCaster.mask, 0, 0);
+        
+        // apply current shader
+        shaderCallbacks[currentShader]();
+        
+        // draw shadow polygons
+        Globals.canvas.noFill();
+        Globals.canvas.stroke("#00ff00");
+        Globals.canvas.strokeWeight(2);
+        for (const polygon of Globals.scaledShadowPolygons.slice(0, -1)) {
+            Globals.canvas.beginShape();
+            for (const vertex of polygon) {
+                Globals.canvas.vertex(vertex.x, vertex.y);
+            }
+            Globals.canvas.endShape("close");
+        }
+        
+        p5.image(Globals.canvas, 0, 0, p5.width, p5.height);
+        
+        // show framerate
+        fpsBuffer.push(p5.frameRate());
+        fpsBuffer.shift();
+        const averageFps = fpsBuffer.reduce((a, b) => a + b, 0) / fpsBuffer.length;
+        p5.noStroke();
+        p5.fill("#000000a0");
+        p5.rect(0, 0, 65, 25);
+        p5.fill("#00ff00");
+        p5.textFont("Roboto Mono", 16);
+        p5.textAlign("left", "top");
+        p5.text(`${Math.floor(averageFps)} FPS`, 2, 5);
+    };
+    
+    function keyPressed(event) {
+        showThumbnail = true;
+    }
+    
+    function mousePressed(event) {
+        currentShader = (currentShader + 1) % shaderCallbacks.length;
+    }
+};
+
+// error checks need to be disabled here because otherwise typescript explodes for some reason
+const instance = new p5(sketch);
+})();</script>
+
+<!-- everything below this line was written by bluebird -->
+</head>
+<body style="margin:0;overflow:hidden;">
+<!--The Thumbnail Script 2.1.0 12/18/2023 by Bluebird@kaid_157624541333313939750668--><script src="https://cdn.jsdelivr.net/npm/html2canvas@1.4.1/dist/html2canvas.min.js"></script><script type>var r=600,s=document.documentElement.clientWidth;window.parent.html2canvas=t=>{try{html2canvas(document.body,{width:s,height:s,useCORS:!0,onclone:t=>t.getAnimations().forEach((t=>{try{t.finish()}catch{}}))}).then((t=>{var e=document.createElement("canvas");e.width=r,e.height=r,e.getContext("2d").drawImage(t,0,0,t.width,t.height,0,0,r,r),window.top.postMessage(e.toDataURL(),"*")})).catch((t=>{alert("Thumbnail Script Error: "+t)}))}catch{window.top.postMessage(document.createElement("canvas").toDataURL(),"*")}};
+</script>
+<script>/*Extra Script tag for reload button.*/</script>
+</body>
+</html>
